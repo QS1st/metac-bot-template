@@ -1,0 +1,322 @@
+name: Harvest telemetry (one-off)
+
+# WHY THIS EXISTS
+#
+# Fall 2026 was run as a measurement. The measurement lives in the run logs:
+# every IBJ-TELEMETRY line (research, subquestions, each sample forecast).
+# GitHub deletes Actions logs after the repository's retention period
+# (90 days by default for public repos), so the first Fall logs start to
+# disappear in late December 2026. This workflow copies them out before that
+# happens, into ONE downloadable artifact.
+#
+# READ-ONLY BY DESIGN. It reads run metadata and run logs and uploads an
+# artifact. It never commits, never enables or disables a workflow, never
+# touches main.py, never calls Metaculus or OpenRouter, and uses no secrets
+# beyond the automatic read-only GITHUB_TOKEN.
+#
+# VISIBILITY. The repo is public, so the raw logs are already readable by
+# anyone signed in to GitHub, and so is this artifact. It adds nothing that is
+# not already public; it just gathers it in one place before it expires. It is
+# kept for 30 days, long enough to download, then deleted by GitHub.
+#
+# LIMITS (audited 12 Dec 2026).
+#  * The run-listing endpoint returns at most 1,000 results when filtered by
+#    date, silently. So runs are listed ONE UTC DAY AT A TIME and each day is
+#    checked against the API's own total_count; any shortfall fails the job.
+#  * GITHUB_TOKEN allows ~1,000 requests an hour. Listing costs ~170, each
+#    log one more. Empty runs (no open questions, ~50-60 s) are skipped by
+#    duration; the cut-off is an input and a histogram of every run's duration
+#    is written so a bad cut-off is visible.
+#  * A log link from GitHub is valid for about one minute, so each log is
+#    downloaded IMMEDIATELY and any rate-limit wait happens afterwards.
+#  * Oldest runs are processed first: they are the ones closest to expiry.
+#  * Partial data never goes green: if more than 5% of the picked runs could
+#    not be fetched, the job fails (the artifact is still uploaded).
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Earliest run date to include (YYYY-MM-DD, UTC)"
+        default: "2026-09-20"
+        required: true
+      min_seconds:
+        description: "Skip runs shorter than this many seconds (empty runs take ~50-60s)"
+        default: "65"
+        required: true
+
+permissions:
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Harvest logs and telemetry
+        timeout-minutes: 340
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SINCE: ${{ github.event.inputs.since }}
+          MIN_SECONDS: ${{ github.event.inputs.min_seconds }}
+          WORKFLOW_FILE: run_bot_on_tournament.yaml
+        run: |
+          mkdir -p out/logs
+          python3 - <<'PY'
+          import io, json, os, sys, time, zipfile, http.client, urllib.request, urllib.error, urllib.parse
+          from collections import Counter
+          from datetime import datetime, timezone, date, timedelta
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          since = date.fromisoformat(os.environ["SINCE"].strip())
+          min_s = float(os.environ["MIN_SECONDS"])
+          wf = os.environ["WORKFLOW_FILE"]
+          api = "https://api.github.com"
+          marker = "IBJ-TELEMETRY "
+          HDRS = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          warnings = []
+
+          def warn(msg):
+              warnings.append(msg)
+              print(f"::warning::{msg}", flush=True)
+
+          def rate_wait(headers):
+              """Sleep until the reset if the remaining budget is nearly spent."""
+              left = headers.get("X-RateLimit-Remaining")
+              if left is not None and int(left) < 25:
+                  reset = int(headers.get("X-RateLimit-Reset", "0") or 0)
+                  wait = max(0, reset - int(time.time())) + 5
+                  print(f"rate limit low ({left}); sleeping {wait}s", flush=True)
+                  time.sleep(min(wait, 3700))
+
+          def is_rate_limited(e):
+              return (e.code == 429 or (e.code == 403 and (
+                  e.headers.get("X-RateLimit-Remaining") == "0"
+                  or e.headers.get("Retry-After"))))
+
+          def rl_sleep(e):
+              ra = e.headers.get("Retry-After")
+              if ra and ra.isdigit():
+                  wait = int(ra) + 1
+              else:
+                  reset = int(e.headers.get("X-RateLimit-Reset", "0") or 0)
+                  wait = max(60, reset - int(time.time()) + 5)
+              print(f"HTTP {e.code} (rate limited); sleeping {wait}s", flush=True)
+              time.sleep(min(wait, 3700))
+
+          def get_json(url):
+              for attempt in range(8):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=HDRS), timeout=120) as resp:
+                          body = json.loads(resp.read())
+                          rate_wait(resp.headers)
+                          return body
+                  except urllib.error.HTTPError as e:
+                      if is_rate_limited(e):
+                          rl_sleep(e); continue
+                      if e.code >= 500 and attempt < 7:
+                          time.sleep(10 * (attempt + 1)); continue
+                      raise
+                  except (urllib.error.URLError, http.client.HTTPException, OSError):
+                      if attempt < 7:
+                          time.sleep(10 * (attempt + 1)); continue
+                      raise
+              raise RuntimeError(f"gave up on {url}")
+
+          # ---- 1. List runs one UTC day at a time (dodges the 1,000 cap). ----
+          seen = {}
+          d = since
+          today = datetime.now(timezone.utc).date()
+          while d <= today:
+              window = urllib.parse.quote(f"{d}T00:00:00Z..{d}T23:59:59Z", safe="")
+              page, got, total = 0, 0, None
+              while True:
+                  page += 1
+                  data = get_json(f"{api}/repos/{repo}/actions/workflows/{wf}/runs"
+                                  f"?per_page=100&page={page}&created={window}")
+                  total = data.get("total_count", 0)
+                  if total >= 1000:
+                      sys.exit(f"{d}: {total} runs in one day - window too big, split it")
+                  batch = data.get("workflow_runs", [])
+                  for r in batch:
+                      seen[r["id"]] = r
+                  got += len(batch)
+                  if not batch or got >= total:
+                      break
+              if got < total:
+                  sys.exit(f"{d}: listed {got} of {total} runs - listing incomplete")
+              d += timedelta(days=1)
+          runs = sorted(seen.values(), key=lambda r: r["created_at"])  # oldest first
+          print(f"listed {len(runs)} runs from {since} to {today}", flush=True)
+
+          def secs(r):
+              try:
+                  a = datetime.fromisoformat(r["run_started_at"].replace("Z", "+00:00"))
+                  b = datetime.fromisoformat(r["updated_at"].replace("Z", "+00:00"))
+                  return (b - a).total_seconds()
+              except Exception:
+                  return -1
+
+          # ---- 2. Duration histogram of EVERY run. ----
+          hist = Counter(int(secs(r) // 10) * 10 for r in runs)
+          with open("out/duration_histogram.txt", "w") as f:
+              f.write("seconds_bucket\truns\n")
+              for k in sorted(hist):
+                  f.write(f"{k}\t{hist[k]}\n")
+          border = sum(1 for r in runs if 60 <= secs(r) < 90)
+          print(f"{border} runs lasted 60-90 s (near the cut-off of {min_s:g} s)", flush=True)
+
+          # ---- 3. Download logs: fresh link each try, download at once. ----
+          _noredir = urllib.request.build_opener(
+              type("NoRedirect", (urllib.request.HTTPRedirectHandler,),
+                   {"redirect_request": lambda self, *a, **k: None}))
+
+          def fetch_log_zip(run_id, attempt_no=None):
+              """Return (bytes, status). The logs endpoint answers 302 to a
+              signed storage URL valid ~1 minute; fetch it immediately and
+              WITHOUT our Authorization header. On a storage failure, ask for a
+              fresh link rather than retrying a stale one."""
+              path = (f"/attempts/{attempt_no}/logs" if attempt_no else "/logs")
+              url = f"{api}/repos/{repo}/actions/runs/{run_id}{path}"
+              for attempt in range(6):
+                  try:
+                      _noredir.open(urllib.request.Request(url, headers=HDRS), timeout=120)
+                      return None, "unexpected-200"
+                  except urllib.error.HTTPError as e:
+                      if e.code in (301, 302, 303, 307, 308):
+                          loc = e.headers.get("Location")
+                          if not loc:
+                              return None, "no-location"
+                          try:
+                              with urllib.request.urlopen(loc, timeout=300) as resp:
+                                  blob = resp.read()
+                              rate_wait(e.headers)   # wait AFTER downloading
+                              return blob, "ok"
+                          except Exception:
+                              rate_wait(e.headers)
+                              time.sleep(5)
+                              continue               # fresh link next loop
+                      if e.code == 404:
+                          return None, "http-404"
+                      if e.code == 410:
+                          return None, "http-410-expired"
+                      if is_rate_limited(e):
+                          rl_sleep(e); continue
+                      if e.code >= 500:
+                          time.sleep(10 * (attempt + 1)); continue
+                      return None, f"http-{e.code}"
+                  except (urllib.error.URLError, http.client.HTTPException, OSError):
+                      time.sleep(10 * (attempt + 1))
+                      continue
+              return None, "storage-fail"
+
+          picked = [r for r in runs if secs(r) >= min_s and r.get("status") == "completed"]
+          print(f"downloading logs for {len(picked)} runs >= {min_s:g}s", flush=True)
+          status_by_run = {}
+          n_lines = 0
+
+          picked_ids = {r["id"] for r in picked}
+          def write_index():
+              with open("out/runs_index.jsonl", "w") as f:
+                  for r in runs:
+                      f.write(json.dumps({
+                          "run_id": r["id"], "run_number": r["run_number"],
+                          "run_attempt": r.get("run_attempt"),
+                          "event": r["event"], "created_at": r["created_at"],
+                          "conclusion": r["conclusion"], "seconds": secs(r),
+                          "head_sha": r["head_sha"],
+                          "log_status": status_by_run.get(r["id"], ["skipped-short"] if r["id"] not in picked_ids else ["not-yet-fetched"]),
+                      }) + "\n")
+
+          write_index()
+          with open("out/telemetry.jsonl", "w") as tel:
+              for i, r in enumerate(picked, 1):
+                  attempts = [None] + list(range(1, int(r.get("run_attempt") or 1)))
+                  statuses = []
+                  for att in attempts:          # latest attempt, then earlier ones
+                      blob, st = fetch_log_zip(r["id"], att)
+                      if blob is None:
+                          statuses.append(st); continue
+                      try:
+                          z = zipfile.ZipFile(io.BytesIO(blob))
+                      except zipfile.BadZipFile:
+                          statuses.append("badzip"); continue
+                      # The zip may hold per-step files (in a folder) AND a
+                      # combined file per job at the top level. Take per-step
+                      # files if any exist, else everything: no double count.
+                      names = [n for n in z.namelist() if not n.endswith("/")]
+                      nested = [n for n in names if "/" in n]
+                      full = "\n".join(z.read(n).decode("utf-8", "replace") for n in (nested or names))
+                      tag = f"a{att}" if att else "latest"
+                      with open(f"out/logs/run_{r['run_number']}_{r['id']}_{tag}.txt", "w") as lf:
+                          lf.write(full)
+                      for line in full.splitlines():
+                          k = line.find(marker)
+                          if k < 0:
+                              continue
+                          payload = line[k + len(marker):].strip()
+                          try:
+                              obj = json.loads(payload)
+                          except Exception:
+                              obj = {"unparsed": payload[:2000]}
+                          tel.write(json.dumps({
+                              "run_id": r["id"], "run_number": r["run_number"],
+                              "run_attempt": att or int(r.get("run_attempt") or 1),
+                              "run_created": r["created_at"],
+                              "log_time": line[:28].strip(),
+                              "t": obj,
+                          }) + "\n")
+                          n_lines += 1
+                      statuses.append("ok")
+                  status_by_run[r["id"]] = statuses
+                  tel.flush()
+                  if i % 25 == 0:
+                      print(f"  {i}/{len(picked)} runs, {n_lines} telemetry lines", flush=True)
+
+          write_index()
+
+          failed = {rid: s for rid, s in status_by_run.items() if s and s[0] != "ok"}
+          reasons = Counter(s[0] for s in failed.values())
+          summary = {
+              "since": str(since), "min_seconds": min_s,
+              "runs_listed": len(runs), "runs_picked": len(picked),
+              "runs_ok": len(picked) - len(failed),
+              "runs_failed": len(failed), "failure_reasons": dict(reasons),
+              "runs_60_to_90s": border,
+              "telemetry_lines": n_lines,
+              "generated": datetime.now(timezone.utc).isoformat(),
+          }
+          if failed:
+              warn(f"{len(failed)} of {len(picked)} logs could not be fetched: {dict(reasons)}")
+          with open("out/SUMMARY.json", "w") as f:
+              json.dump({**summary, "warnings": warnings}, f, indent=2)
+          print(json.dumps(summary, indent=2))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Telemetry harvest\n\n")
+              if failed:
+                  f.write(f"**WARNING: {len(failed)} of {len(picked)} logs missing - see SUMMARY.json**\n\n")
+              f.write("```\n" + json.dumps(summary, indent=2) + "\n```\n")
+          if n_lines == 0:
+              sys.exit("No telemetry lines found - failing so this is not mistaken for success.")
+          if picked and len(failed) > 0.05 * len(picked):
+              sys.exit(f"{len(failed)} of {len(picked)} logs missing (>5%) - failing loudly.")
+          PY
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ibjonny-telemetry-harvest
+          path: out/
+          retention-days: 30
+          if-no-files-found: warn
