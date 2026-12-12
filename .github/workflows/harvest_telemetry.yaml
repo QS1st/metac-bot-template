@@ -38,7 +38,7 @@ on:
     inputs:
       since:
         description: "Earliest run date to include (YYYY-MM-DD, UTC)"
-        default: "2026-09-20"
+        default: "2026-09-22"
         required: true
       min_seconds:
         description: "Skip runs shorter than this many seconds (empty runs take ~50-60s)"
@@ -181,13 +181,14 @@ jobs:
               type("NoRedirect", (urllib.request.HTTPRedirectHandler,),
                    {"redirect_request": lambda self, *a, **k: None}))
 
-          def fetch_log_zip(run_id, attempt_no=None):
+          def fetch_log_zip(run_id, attempt_no=None, url=None):
               """Return (bytes, status). The logs endpoint answers 302 to a
               signed storage URL valid ~1 minute; fetch it immediately and
               WITHOUT our Authorization header. On a storage failure, ask for a
               fresh link rather than retrying a stale one."""
-              path = (f"/attempts/{attempt_no}/logs" if attempt_no else "/logs")
-              url = f"{api}/repos/{repo}/actions/runs/{run_id}{path}"
+              if url is None:
+                  path = (f"/attempts/{attempt_no}/logs" if attempt_no else "/logs")
+                  url = f"{api}/repos/{repo}/actions/runs/{run_id}{path}"
               for attempt in range(6):
                   try:
                       _noredir.open(urllib.request.Request(url, headers=HDRS), timeout=120)
@@ -223,7 +224,10 @@ jobs:
           picked = [r for r in runs if secs(r) >= min_s and r.get("status") == "completed"]
           print(f"downloading logs for {len(picked)} runs >= {min_s:g}s", flush=True)
           status_by_run = {}
+          lines_by_run = {}
           n_lines = 0
+          fallback_used = 0
+          FALLBACK_SECONDS = 75
 
           picked_ids = {r["id"] for r in picked}
           def write_index():
@@ -238,6 +242,51 @@ jobs:
                           "log_status": status_by_run.get(r["id"], ["skipped-short"] if r["id"] not in picked_ids else ["not-yet-fetched"]),
                       }) + "\n")
 
+          def extract(full, r, att, tel):
+              """Write each distinct IBJ-TELEMETRY line in `full`; return count."""
+              global n_lines
+              seen_lines = set()
+              run_lines = 0
+              for line in full.splitlines():
+                  k = line.find(marker)
+                  if k < 0:
+                      continue
+                  key = line.strip()
+                  if key in seen_lines:
+                      continue
+                  seen_lines.add(key)
+                  payload = line[k + len(marker):].strip()
+                  try:
+                      obj = json.loads(payload)
+                  except Exception:
+                      obj = {"unparsed": payload[:2000]}
+                  tel.write(json.dumps({
+                      "run_id": r["id"], "run_number": r["run_number"],
+                      "run_attempt": att or int(r.get("run_attempt") or 1),
+                      "run_created": r["created_at"],
+                      "log_time": line[:28].strip(),
+                      "t": obj,
+                  }) + "\n")
+                  n_lines += 1
+                  run_lines += 1
+              return run_lines
+
+          def job_logs_text(run_id):
+              """FALLBACK: some run-log zips hold no step output. The per-job
+              log endpoint (also a 302 to plain text) does. Two requests per
+              job, so used only for runs long enough to have forecast."""
+              try:
+                  jobs = get_json(f"{api}/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+              except Exception as e:
+                  print(f"run {run_id}: could not list jobs ({e})", flush=True)
+                  return None
+              parts = []
+              for j in jobs:
+                  blob, st = fetch_log_zip(run_id, url=f"{api}/repos/{repo}/actions/jobs/{j['id']}/logs")
+                  if blob:
+                      parts.append(blob.decode("utf-8", "replace"))
+              return "\n".join(parts) if parts else None
+
           write_index()
           with open("out/telemetry.jsonl", "w") as tel:
               for i, r in enumerate(picked, 1):
@@ -251,33 +300,29 @@ jobs:
                           z = zipfile.ZipFile(io.BytesIO(blob))
                       except zipfile.BadZipFile:
                           statuses.append("badzip"); continue
-                      # The zip may hold per-step files (in a folder) AND a
-                      # combined file per job at the top level. Take per-step
-                      # files if any exist, else everything: no double count.
+                      # Read EVERY file in the zip. The layout varies: in the
+                      # live run of 12 Dec 2026 the folder held only a short
+                      # system.txt and the real output sat in the top-level
+                      # combined file, so preferring folder files lost almost
+                      # everything. Duplicates across files are removed per
+                      # line below instead.
                       names = [n for n in z.namelist() if not n.endswith("/")]
-                      nested = [n for n in names if "/" in n]
-                      full = "\n".join(z.read(n).decode("utf-8", "replace") for n in (nested or names))
+                      full = "\n".join(z.read(n).decode("utf-8", "replace") for n in names)
                       tag = f"a{att}" if att else "latest"
                       with open(f"out/logs/run_{r['run_number']}_{r['id']}_{tag}.txt", "w") as lf:
                           lf.write(full)
-                      for line in full.splitlines():
-                          k = line.find(marker)
-                          if k < 0:
-                              continue
-                          payload = line[k + len(marker):].strip()
-                          try:
-                              obj = json.loads(payload)
-                          except Exception:
-                              obj = {"unparsed": payload[:2000]}
-                          tel.write(json.dumps({
-                              "run_id": r["id"], "run_number": r["run_number"],
-                              "run_attempt": att or int(r.get("run_attempt") or 1),
-                              "run_created": r["created_at"],
-                              "log_time": line[:28].strip(),
-                              "t": obj,
-                          }) + "\n")
-                          n_lines += 1
+                      run_lines = extract(full, r, att, tel)
                       statuses.append("ok")
+                      if att is None:
+                          lines_by_run[r["id"]] = run_lines
+                  if (statuses and statuses[0] == "ok" and lines_by_run.get(r["id"], 0) == 0
+                          and secs(r) >= FALLBACK_SECONDS):
+                      text = job_logs_text(r["id"])
+                      if text:
+                          with open(f"out/logs/run_{r['run_number']}_{r['id']}_joblog.txt", "w") as lf:
+                              lf.write(text)
+                          lines_by_run[r["id"]] = extract(text, r, None, tel)
+                          fallback_used += 1
                   status_by_run[r["id"]] = statuses
                   tel.flush()
                   if i % 25 == 0:
@@ -286,6 +331,10 @@ jobs:
           write_index()
 
           failed = {rid: s for rid, s in status_by_run.items() if s and s[0] != "ok"}
+          # A run that lasted 110 s or more almost certainly forecast something.
+          # If many such runs yield no telemetry, extraction is broken.
+          long_ok = [r for r in picked if secs(r) >= 110 and r["id"] not in failed]
+          long_empty = [r for r in long_ok if lines_by_run.get(r["id"], 0) == 0]
           reasons = Counter(s[0] for s in failed.values())
           summary = {
               "since": str(since), "min_seconds": min_s,
@@ -293,21 +342,30 @@ jobs:
               "runs_ok": len(picked) - len(failed),
               "runs_failed": len(failed), "failure_reasons": dict(reasons),
               "runs_60_to_90s": border,
+              "runs_110s_plus": len(long_ok),
+              "runs_110s_plus_without_telemetry": len(long_empty),
+              "job_log_fallbacks": fallback_used,
+              "runs_with_telemetry": sum(1 for v in lines_by_run.values() if v),
               "telemetry_lines": n_lines,
               "generated": datetime.now(timezone.utc).isoformat(),
           }
           if failed:
               warn(f"{len(failed)} of {len(picked)} logs could not be fetched: {dict(reasons)}")
+          if long_empty:
+              warn(f"{len(long_empty)} of {len(long_ok)} runs of 110s+ have no telemetry: "
+                   + ",".join(str(r["run_number"]) for r in long_empty[:50]))
           with open("out/SUMMARY.json", "w") as f:
               json.dump({**summary, "warnings": warnings}, f, indent=2)
           print(json.dumps(summary, indent=2))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("## Telemetry harvest\n\n")
-              if failed:
-                  f.write(f"**WARNING: {len(failed)} of {len(picked)} logs missing - see SUMMARY.json**\n\n")
+              for w in warnings:
+                  f.write(f"**WARNING: {w}**\n\n")
               f.write("```\n" + json.dumps(summary, indent=2) + "\n```\n")
           if n_lines == 0:
               sys.exit("No telemetry lines found - failing so this is not mistaken for success.")
+          if long_ok and len(long_empty) > 0.25 * len(long_ok):
+              sys.exit(f"{len(long_empty)} of {len(long_ok)} runs of 110s+ (over 25%) produced no telemetry - extraction looks broken.")
           if picked and len(failed) > 0.05 * len(picked):
               sys.exit(f"{len(failed)} of {len(picked)} logs missing (>5%) - failing loudly.")
           PY
